@@ -1,7 +1,7 @@
 // Shared message types (simple tagged tuples)
 pub type Msg {
   Gossip(String)
-  GossipHeard
+  //GossipHeard
   PushSum(Float, Float)
   Start
   Terminated

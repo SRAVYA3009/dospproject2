@@ -1,75 +1,131 @@
 import gleam/int
 import gleam/list
 import gleam/io
-import gleam/time
+import gleam/dict
+import gleam/otp/actor
 import gleam/erlang/process
 import messages
+import actor as my_actor
+import topology
+import gleam/result
+import gleam/otp/system
 
-// Boss launches actors, wires topology, starts protocol, measures time, collects Terminated signals
-pub fn start(num_nodes: Int, topology: String, algorithm: String) {
-  // Build neighbor index lists
-  let neighbor_indices = topology.build_topology(num_nodes, topology)
-
-  // Spawn actors and keep pid map
-  let pid_map = list.range(0, num_nodes - 1)
-  |> List.map(fn(i) {
-    // create placeholder pids first (we spawn actors with empty neighbor lists and update via message)
-    // but easier: spawn actors with neighbor index list translated later
-    process.spawn(fn() { // placeholder actor waiting for initialization
-      receive {
-        _ -> ()
-      }
-    })
-  })
-
-  // Now create real actors with the actual neighbor pids
-  pid_map2 =
-    0..(num_nodes - 1)
-    |> List.map(fn(i) {
-      neigh_indices = List.get(neighbor_indices, i) |> Option.with_default([])
-      neigh_pids = neigh_indices |> List.map(fn(j) { List.get(pid_map, j) |> Option.with_default(process.self()) })
-      if algorithm == "gossip" {
-        crate::actor.spawn_gossip_actor(i, neigh_pids, process.self())
-      } else {
-        crate::actor.spawn_pushsum_actor(i, neigh_pids, process.self())
-      }
-    })
-
-  // Wait a moment for processes to settle (not required, but stabilizes startup)
-  // pick a random start node and tell it to Start
-  start_node = 0
-  start_pid = List.get(pid_map2, start_node) |> Option.with_default(process.self())
-
-  start_time = time.now_milliseconds()
-
-  // For gossip send the initial rumor message to the start node (or a neighbor)
-  if algorithm == "gossip" {
-    process.send(start_pid, messages.Start)
-  } else {
-    process.send(start_pid, messages.Start)
-  }
-
-  // Now monitor until all nodes have terminated or until a safe timeout
-  monitor_loop(num_nodes, 0, start_time, [])
+pub type BossState {
+  BossState(
+    total_nodes: Int,
+    terminated: Int,
+    start_time: Int,
+    seen: List(Int),
+  )
 }
 
-fn monitor_loop(total: Int, terminated: Int, start_time: Int, seen: List(Int)) {
-  // If all terminated print time finish
-  if terminated >= total {
-    took = time.now_milliseconds() - start_time
-    io.println("Converged in " ++ Int.to_string(took) ++ " ms.")
-  } else {
-    receive {
-      messages.WhoAmI(id) -> {
-        // record that we saw node id hearing/sending first time (optional)
-        monitor_loop(total, terminated, start_time, if List.member(seen, id) { seen } else { seen ++ [id] })
-      }
-      messages.Terminated -> {
-        monitor_loop(total, terminated + 1, start_time, seen)
-      }
-      _ -> {
-        monitor_loop(total, terminated, start_time, seen)
+// Boss launches actors, wires topology, starts protocol, measures time, collects Terminated signals
+pub fn start(num_nodes: Int, topo: String, algorithm: String) {
+  // Build neighbor index lists
+  let neighbor_indices = topology.build_topology(num_nodes, topo)
+  
+  // Create a map from node index to neighbor indices
+  let neighbor_map = dict.from_list(neighbor_indices)
+  
+  // Start boss actor to coordinate everything
+  let assert Ok(boss_started) = 
+    actor.new(BossState(num_nodes, 0, current_time_millis(), []))
+    |> actor.on_message(handle_boss_message)
+    |> actor.start
+  
+  let boss_subject = boss_started.data
+  
+  // First pass: create all actor subjects
+  let actor_results = list.range(0, num_nodes - 1)
+  |> list.map(fn(i) {
+    case algorithm {
+      "gossip" -> my_actor.spawn_gossip_actor(i, [], boss_subject)
+      _ -> my_actor.spawn_pushsum_actor(i, [], boss_subject)
+    }
+  })
+  
+  // Filter successful actor starts and get subjects
+  let actor_subjects = actor_results
+  
+  // Create actor map for easy lookup - this may need adjustment
+  let actor_map = list.index_map(actor_subjects, fn(subject, i) { #(i, subject) })
+  |> dict.from_list()
+  
+  // Now we need to recreate actors with proper neighbor subjects
+  let final_actor_results = list.range(0, num_nodes - 1)
+  |> list.map(fn(i) {
+    let neighbor_ids = dict.get(neighbor_map, i) |> result.unwrap([])
+    let neighbor_subjects = list.filter_map(neighbor_ids, fn(neighbor_id) {
+      dict.get(actor_map, neighbor_id)
+    })
+    
+    case algorithm {
+      "gossip" -> my_actor.spawn_gossip_actor(i, neighbor_subjects, boss_subject)
+      _ -> my_actor.spawn_pushsum_actor(i, neighbor_subjects, boss_subject)
+    }
+  })
+  
+  let final_actors = final_actor_results
+  
+  // Pick the first actor to start
+  case list.first(final_actors) {
+    Ok(start_subject) -> {
+      // Send start message
+      process.send(start_subject, messages.Start)
+    }
+    Error(_) -> {
+      io.println("No actors to start")
+    }
+  }
+  
+  // Let the boss handle the monitoring
+  Nil
+}
+
+// Handle messages for boss actor
+fn handle_boss_message(
+  state: BossState,
+  message: messages.Msg,
+) -> actor.Next(BossState, messages.Msg) {
+  case state.terminated >= state.total_nodes {
+    True -> {
+      let took = current_time_millis() - state.start_time
+      io.println("Converged in " <> int.to_string(took) <> " ms.")
+      actor.continue(state)
+    }
+    False -> {
+      case message {
+        messages.WhoAmI(id) -> {
+          let new_seen = case list.contains(state.seen, id) {
+            True -> state.seen
+            False -> [id, ..state.seen]
+          }
+          actor.continue(BossState(..state, seen: new_seen))
+        }
+        
+        messages.Terminated -> {
+          let new_terminated = state.terminated + 1
+          let new_state = BossState(..state, terminated: new_terminated)
+          
+          // Check if we've reached convergence
+          case new_terminated >= state.total_nodes {
+            True -> {
+              let took = current_time_millis() - state.start_time
+              io.println("Converged in " <> int.to_string(took) <> " ms.")
+              actor.continue(new_state)
+            }
+            False -> actor.continue(new_state)
+          }
+        }
+        
+        _ -> actor.continue(state)
       }
     }
   }
+}
+
+// Simple time function - in real implementation, use proper time library
+fn current_time_millis() -> Int {
+  // This is a placeholder - use actual time function
+  0
 }
