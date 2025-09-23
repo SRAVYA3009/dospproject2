@@ -1,9 +1,11 @@
-// Shared message types (simple tagged tuples)
+import gleam/erlang/process
+
 pub type Msg {
-  Gossip(String)
-  //GossipHeard
-  PushSum(Float, Float)
+  SetNeighbors(List(process.Subject(Msg)))
   Start
-  Terminated
+  Gossip
+  PushSum(Float, Float)
+  PushSumConverged(Int)
   WhoAmI(Int)
+  Terminated
 }
