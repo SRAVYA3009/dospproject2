@@ -4,7 +4,6 @@ Project-2 Gossip Protocol
 - Valluri Sri Sravya  
 - Lokesh Vaddi
 
-
 ## ✅ What is Working
 - Gossip protocol for rumor spreading  
 - Push-Sum protocol for average computation  
